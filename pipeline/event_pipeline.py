@@ -1,0 +1,431 @@
+import threading
+import queue
+import time
+from typing import Dict, Any, List
+from processing import (
+    log_message,
+    clean_usgs_earthquake_events,
+    save_events_to_json,
+    compute_basic_stats
+)
+
+
+class EventPipeline:
+    # Producer-Consumer pattern kullanarak event işleme
+    
+    def __init__(self, num_consumers: int = 3, max_queue_size: int = 100):
+        self.input_queue = queue.Queue(maxsize=max_queue_size)
+        self.output_queue = queue.Queue()
+        self.num_consumers = num_consumers
+        self.consumer_threads = []
+        self.running = False
+        self.processed_count = 0
+        self.error_count = 0
+        self.lock = threading.Lock()
+        
+        self.processors = {
+            'USGSEarthquakeSource': self._process_earthquake_events,
+            'OpenWeatherSource': self._process_weather_events,
+            'EONETSource': self._process_eonet_events,
+            'EONETWildfireSource': self._process_wildfire_events,
+            'EONETStormSource': self._process_storm_events,
+            'EONETVolcanoSource': self._process_volcano_events,
+            'OpenMeteoFloodSource': self._process_flood_events,
+            'default': self._process_generic_events
+        }
+        
+        log_message(f"EventPipeline initialized with {num_consumers} consumers", "INFO")
+    
+    def _process_earthquake_events(self, events: List[Any], source_name: str) -> Dict[str, Any]:
+        try:
+            cleaned_events = clean_usgs_earthquake_events(events)
+            
+            if cleaned_events:
+                filename = f"earthquakes_{int(time.time())}.json"
+                save_events_to_json(cleaned_events, filename)
+                
+                from processing.storage import eski_dosyalari_temizle
+                eski_dosyalari_temizle()
+                
+                stats_events = [ev.toDictionary() if hasattr(ev, 'toDictionary') else ev for ev in cleaned_events]
+                stats = compute_basic_stats(stats_events)
+                
+                return {
+                    'success': True,
+                    'source': source_name,
+                    'event_count': len(cleaned_events),
+                    'stats': stats,
+                    'filename': filename
+                }
+            else:
+                return {'success': False, 'source': source_name, 'error': 'No valid events'}
+                
+        except Exception as e:
+            log_message(f"Error processing earthquake events: {str(e)}", "ERROR")
+            return {'success': False, 'source': source_name, 'error': str(e)}
+    
+    def _process_weather_events(self, events: List[Any], source_name: str) -> Dict[str, Any]:
+        try:
+            if not events:
+                return {'success': False, 'source': source_name, 'error': 'No weather events'}
+            
+            from pathlib import Path
+            from processing.storage import veri_klasoru
+            from models import Weather
+            import json
+            
+            with self.lock:
+                weather_file = veri_klasoru / "weather_all.json"
+                
+                all_weather = []
+                if weather_file.exists():
+                    try:
+                        with open(weather_file, 'r', encoding='utf-8') as f:
+                            existing_data = json.load(f)
+                            if isinstance(existing_data, list):
+                                for item in existing_data:
+                                    if isinstance(item, dict):
+                                        all_weather.append(Weather.fromDict(item))
+                                    else:
+                                        all_weather.append(item)
+                    except:
+                        pass
+                
+                city_current_dict = {}
+                forecast_list = []
+                
+                for item in all_weather:
+                    item_dict = item.toDictionary() if hasattr(item, 'toDictionary') else item
+                    if item_dict.get('type') == 'weather_forecast':
+                        forecast_list.append(item)
+                    else:
+                        city = item_dict.get('location')
+                        if city:
+                            city_current_dict[city] = item
+                
+                for event in events:
+                    event_dict = event.toDictionary() if hasattr(event, 'toDictionary') else event
+                    event_type = event_dict.get('type', 'weather')
+                    city = event_dict.get('location')
+                    
+                    if event_type == 'weather_forecast':
+                        forecast_list.append(event)
+                    elif city:
+                        city_current_dict[city] = event
+                
+                all_weather = list(city_current_dict.values()) + forecast_list
+                save_events_to_json(all_weather, "weather_all.json")
+                
+                from processing.storage import eski_dosyalari_temizle
+                eski_dosyalari_temizle()
+            
+            return {
+                'success': True,
+                'source': source_name,
+                'event_count': len(events),
+                'total_cities': len(city_current_dict),
+                'data': events[0].toDictionary() if events and hasattr(events[0], 'toDictionary') else (events[0] if events else None),
+                'filename': 'weather_all.json'
+            }
+            
+        except Exception as e:
+            log_message(f"Error processing weather events: {str(e)}", "ERROR")
+            return {'success': False, 'source': source_name, 'error': str(e)}
+    
+    def _process_eonet_events(self, events: List[Any], source_name: str) -> Dict[str, Any]:
+        try:
+            if not events:
+                return {'success': False, 'source': source_name, 'error': 'No EONET events'}
+            
+            filtered_events = []
+            for event in events:
+                event_dict = event.toDictionary() if hasattr(event, 'toDictionary') else event
+                categories = event_dict.get('categories', [])
+                
+                if categories:
+                    categories_str = ','.join(categories).lower()
+                    if 'ice' in categories_str or 'iceberg' in categories_str or 'sea and lake ice' in categories_str:
+                        continue
+                
+                filtered_events.append(event)
+            
+            if filtered_events:
+                filename = "eonet_events.json"
+                save_events_to_json(filtered_events, filename)
+                
+                return {
+                    'success': True,
+                    'source': source_name,
+                    'event_count': len(filtered_events),
+                    'filtered_count': len(events) - len(filtered_events),
+                    'filename': filename
+                }
+            else:
+                return {'success': False, 'source': source_name, 'error': 'No valid events after filtering'}
+                
+        except Exception as e:
+            log_message(f"Error processing EONET events: {str(e)}", "ERROR")
+            return {'success': False, 'source': source_name, 'error': str(e)}
+    
+    def _process_wildfire_events(self, events: List[Any], source_name: str) -> Dict[str, Any]:
+        try:
+            if not events:
+                return {'success': False, 'source': source_name, 'error': 'No wildfire events'}
+            
+            from pipeline.fetch_wildfires import assign_city
+            
+            for ev in events:
+                if isinstance(ev, dict):
+                    lat = ev.get("latitude")
+                    lon = ev.get("longitude")
+                    city = assign_city(lat, lon)
+                    ev["city"] = city
+            
+            filename = "wildfires.json"
+            save_events_to_json(events, filename)
+            
+            return {
+                'success': True,
+                'source': source_name,
+                'event_count': len(events),
+                'filename': filename
+            }
+            
+        except Exception as e:
+            log_message(f"Error processing wildfire events: {str(e)}", "ERROR")
+            return {'success': False, 'source': source_name, 'error': str(e)}
+    
+    def _process_storm_events(self, events: List[Any], source_name: str) -> Dict[str, Any]:
+        try:
+            if not events:
+                return {'success': False, 'source': source_name, 'error': 'No storm events'}
+            
+            from pipeline.fetch_storms import assign_city
+            
+            for ev in events:
+                if isinstance(ev, dict):
+                    lat = ev.get("latitude")
+                    lon = ev.get("longitude")
+                    city = assign_city(lat, lon)
+                    ev["city"] = city
+            
+            filename = "storms.json"
+            save_events_to_json(events, filename)
+            
+            return {
+                'success': True,
+                'source': source_name,
+                'event_count': len(events),
+                'filename': filename
+            }
+            
+        except Exception as e:
+            log_message(f"Error processing storm events: {str(e)}", "ERROR")
+            return {'success': False, 'source': source_name, 'error': str(e)}
+    
+    def _process_volcano_events(self, events: List[Any], source_name: str) -> Dict[str, Any]:
+        try:
+            if not events:
+                return {'success': False, 'source': source_name, 'error': 'No volcano events'}
+            
+            try:
+                from pipeline.fetch_volcanoes import summarize_volcano_events
+                summarize_volcano_events(events)
+            except Exception as e:
+                log_message(f"Volcano özet yazdırma hatası (devam ediliyor): {str(e)}", "WARNING")
+            
+            filename = "volcanoes.json"
+            save_events_to_json(events, filename)
+            
+            return {
+                'success': True,
+                'source': source_name,
+                'event_count': len(events),
+                'filename': filename
+            }
+            
+        except Exception as e:
+            log_message(f"Error processing volcano events: {str(e)}", "ERROR")
+            return {'success': False, 'source': source_name, 'error': str(e)}
+    
+    def _process_flood_events(self, events: List[Any], source_name: str) -> Dict[str, Any]:
+        try:
+            if not events:
+                return {'success': False, 'source': source_name, 'error': 'No flood events'}
+            
+            high_risk_events = [
+                ev for ev in events
+                if isinstance(ev, dict) and ev.get("risk_level") == "high"
+            ]
+            
+            from datetime import datetime
+            from pathlib import Path
+            from processing.storage import veri_klasoru
+            import json
+            
+            payload = {
+                "generated_at": datetime.now().strftime("%Y-%m-%d T%H:%M:%S"),
+                "total_events": len(events),
+                "total_high_risk_events": len(high_risk_events),
+                "events": events,
+                "high_risk_events": high_risk_events,
+            }
+            
+            filename = "flood_risk.json"
+            file_path = veri_klasoru / filename
+            
+            def default_serializer(obj):
+                if isinstance(obj, datetime):
+                    return obj.strftime("%Y-%m-%d T%H:%M:%S")
+                raise TypeError(f"Type {type(obj)} is not JSON serializable")
+            
+            with file_path.open("w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2, default=default_serializer)
+            
+            return {
+                'success': True,
+                'source': source_name,
+                'event_count': len(events),
+                'high_risk_count': len(high_risk_events),
+                'filename': filename
+            }
+            
+        except Exception as e:
+            log_message(f"Error processing flood events: {str(e)}", "ERROR")
+            return {'success': False, 'source': source_name, 'error': str(e)}
+    
+    def _process_generic_events(self, events: Any, source_name: str) -> Dict[str, Any]:
+        try:
+            filename = f"{source_name}_{int(time.time())}.json"
+            save_events_to_json(events if isinstance(events, list) else [events], filename)
+            
+            return {'success': True, 'source': source_name, 'filename': filename}
+            
+        except Exception as e:
+            log_message(f"Error in generic processor: {str(e)}", "ERROR")
+            return {'success': False, 'source': source_name, 'error': str(e)}
+    
+    def _consumer_worker(self, worker_id: int):
+        log_message(f"Consumer worker {worker_id} started", "INFO")
+        
+        while self.running:
+            try:
+                event_data = self.input_queue.get(timeout=1.0)
+                
+                if event_data is None:
+                    self.input_queue.task_done()
+                    break
+                
+                source_name = event_data.get('source', 'unknown')
+                data = event_data.get('data')
+                
+                log_message(f"Worker {worker_id} processing event from {source_name}", "INFO")
+                
+                processor = self.processors.get(source_name, self.processors['default'])
+                result = processor(data, source_name)
+                
+                self.output_queue.put(result)
+                
+                with self.lock:
+                    if result.get('success'):
+                        self.processed_count += 1
+                    else:
+                        self.error_count += 1
+                
+                self.input_queue.task_done()
+                
+            except queue.Empty:
+                continue
+            except Exception as e:
+                log_message(f"Worker {worker_id} error: {str(e)}", "ERROR")
+                with self.lock:
+                    self.error_count += 1
+        
+        log_message(f"Consumer worker {worker_id} stopped", "INFO")
+    
+    def start_consumers(self):
+        if self.running:
+            log_message("Consumers already running", "WARNING")
+            return
+        
+        self.running = True
+        self.processed_count = 0
+        self.error_count = 0
+        
+        log_message(f"Starting {self.num_consumers} consumer workers", "INFO")
+        
+        for i in range(self.num_consumers):
+            thread = threading.Thread(
+                target=self._consumer_worker,
+                args=(i,),
+                name=f"Consumer-{i}",
+                daemon=True
+            )
+            thread.start()
+            self.consumer_threads.append(thread)
+    
+    def stop_consumers(self):
+        if not self.running:
+            log_message("Consumers not running", "WARNING")
+            return
+        
+        log_message("Stopping consumer workers...", "INFO")
+        self.running = False
+        
+        for _ in range(self.num_consumers):
+            self.input_queue.put(None)
+        
+        for thread in self.consumer_threads:
+            thread.join(timeout=5)
+        
+        self.consumer_threads.clear()
+        log_message("All consumer workers stopped", "INFO")
+    
+    def add_events(self, events: Dict[str, Any], block: bool = True, timeout: float = None):
+        try:
+            self.input_queue.put(events, block=block, timeout=timeout)
+            log_message(f"Added events from {events.get('source')} to processing queue", "INFO")
+        except queue.Full:
+            log_message("Processing queue is full, event dropped", "WARNING")
+    
+    def get_results(self, timeout: float = 0.1) -> List[Dict[str, Any]]:
+        results = []
+        
+        try:
+            while not self.output_queue.empty():
+                result = self.output_queue.get(timeout=timeout)
+                results.append(result)
+        except queue.Empty:
+            pass
+        
+        return results
+    
+    def get_statistics(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                'running': self.running,
+                'processed_count': self.processed_count,
+                'error_count': self.error_count,
+                'input_queue_size': self.input_queue.qsize(),
+                'output_queue_size': self.output_queue.qsize(),
+                'num_consumers': self.num_consumers
+            }
+    
+    def wait_for_completion(self, timeout: float = None):
+        import time
+        start_time = time.time()
+        
+        try:
+            if timeout is not None:
+                while self.input_queue.unfinished_tasks > 0:
+                    elapsed = time.time() - start_time
+                    if elapsed > timeout:
+                        log_message(f"Timeout waiting for completion after {timeout}s", "WARNING")
+                        break
+                    time.sleep(0.1)
+            else:
+                self.input_queue.join()
+            
+            log_message("All events processed", "INFO")
+        except Exception as e:
+            log_message(f"Error waiting for completion: {str(e)}", "ERROR")
